@@ -25,8 +25,10 @@ ERROR = "invalid protocol negotiation"
 STAGES = ("parse", "select", "ticket", "bind", "replay", "emit")
 TICKET_VERSION = "1"
 MAX_AGE = 604800
+FUTURE_TOLERANCE = 300
 WINDOW = 8
-NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
+# Server names are labels made only of lowercase letters, dots and hyphens.
+NAME_PATTERN = re.compile(r"[a-z][a-z.-]{0,63}")
 ALPN_PATTERN = re.compile(r"[a-z0-9][a-z0-9./-]{0,31}")
 NONCE_PATTERN = re.compile(r"[0-9a-f]{32}")
 HEX_PATTERN = re.compile(r"[0-9a-f]+")
@@ -78,7 +80,7 @@ def parse_offer(record):
     for item in protocols:
         if not ALPN_PATTERN.fullmatch(item):
             raise ValueError(ERROR)
-    if len(protocols) != len(tuple(protocols)):
+    if len(protocols) != len(set(protocols)):
         raise ValueError(ERROR)
     return {
         "sni": fields["sni"],
@@ -93,8 +95,11 @@ def select_protocol(offer, supported):
     if not isinstance(supported, (list, tuple)) or not supported:
         result["reason"] = "no_policy"
         return result
-    for item in offer["alpn"]:
-        if item in supported:
+    # The endpoint's own preference order decides; the client's listing order
+    # is only the set of offered protocols.
+    offered = set(offer["alpn"])
+    for item in supported:
+        if item in offered:
             result.update(state="ok", protocol=item)
             return result
     result["reason"] = "no_overlap"
@@ -125,17 +130,16 @@ def open_ticket(ticket, key, now):
     if len(parts) != 4:
         result["reason"] = "malformed_ticket"
         return result
+    # The four fields must be complete and appear in the fixed order
+    # version, server name, protocol, issue time.
     named = {}
-    for part in parts:
-        name, _, value = part.partition("=")
-        if name in named or name not in ("ver", "sni", "alpn", "iat"):
+    for part, expected_name in zip(parts, ("ver", "sni", "alpn", "iat")):
+        name, sep, value = part.partition("=")
+        if sep != "=" or name != expected_name:
             result["reason"] = "malformed_ticket"
             return result
         named[name] = value
-    if set(named) != {"ver", "sni", "alpn", "iat"}:
-        result["reason"] = "malformed_ticket"
-        return result
-    if not named["ver"]:
+    if named["ver"] != TICKET_VERSION:
         result["reason"] = "bad_version"
         return result
     if not NAME_PATTERN.fullmatch(named["sni"]) or not ALPN_PATTERN.fullmatch(named["alpn"]):
@@ -147,15 +151,18 @@ def open_ticket(ticket, key, now):
     expected = hmac.new(
         str(key).encode("utf-8"), payload.encode("ascii"), hashlib.sha256
     ).hexdigest()[:32]
-    if not hmac.compare_digest(mac[:8], expected[:8]):
+    # The full 32-hex digest is compared as one whole string.
+    if not hmac.compare_digest(mac, expected):
         result["reason"] = "bad_mac"
         return result
     issued = int(named["iat"])
     moment = _epoch(now)
-    if issued - moment > 300:
+    if issued - moment > FUTURE_TOLERANCE:
         result["reason"] = "ticket_from_future"
         return result
-    if moment - issued >= MAX_AGE:
+    # Closed lower bound: exactly seven days old is still valid; one second
+    # beyond it is stale.
+    if moment - issued > MAX_AGE:
         result["reason"] = "ticket_stale"
         return result
     result.update(state="ok", sni=named["sni"], alpn=named["alpn"], iat=issued)
@@ -165,10 +172,14 @@ def open_ticket(ticket, key, now):
 def bind_ticket(state, offer, selected):
     """Require the ticket to name the current server name and protocol."""
     result = {"state": "rejected", "reason": "", "binding": ""}
-    if offer["sni"] not in state["sni"]:
+    # Exact equality only: a suffix such as "api.example.org.evil" must not
+    # be accepted as the same server name.
+    if offer["sni"] != state["sni"]:
         result["reason"] = "sni_rebind"
         return result
-    if not state["alpn"]:
+    # The ticket protocol must be exactly the protocol negotiated this time;
+    # a mismatch means the peer switched protocols on the same ticket.
+    if state["alpn"] != selected["protocol"]:
         result["reason"] = "alpn_rebind"
         return result
     result.update(state="ok", binding="%s|%s" % (state["sni"], state["alpn"]))
@@ -188,8 +199,10 @@ def check_replay(nonce, seen):
     if any(not isinstance(item, str) or not NONCE_PATTERN.fullmatch(item) for item in window):
         result["reason"] = "malformed_window"
         return result
-    if len(window) > 4:
-        window = window[-4:]
+    # The window remembers only the most recent WINDOW nonces; anything older
+    # has fallen out and is no longer remembered.
+    if len(window) > WINDOW:
+        window = window[-WINDOW:]
     if nonce in window:
         result["reason"] = "replay"
         return result
@@ -198,15 +211,22 @@ def check_replay(nonce, seen):
 
 
 def canonical_binding(offer, selected, state):
-    """Render the audited binding line for one resumption."""
-    return "%s|%s|%s|%d" % (offer["sni"], offer["alpn"][0], state["alpn"], state["iat"])
+    """Render the audit line: server name, negotiated protocol, ticket
+    protocol and issue time, in that fixed order."""
+    return "%s|%s|%s|%d" % (
+        offer["sni"],
+        selected["protocol"],
+        state["alpn"],
+        state["iat"],
+    )
 
 
 def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    # Stages reached up to and including the segment that refused.
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["protocol"] = ""
     result["resumption"] = ""
     result["binding"] = ""
